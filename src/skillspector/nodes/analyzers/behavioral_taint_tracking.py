@@ -24,9 +24,11 @@ from __future__ import annotations
 
 import ast
 import time
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import NamedTuple
+from urllib.parse import urlparse
 
 from skillspector.inspection_ledger import (
     InspectionLedgerEvent,
@@ -329,6 +331,145 @@ class _TaintedVar(NamedTuple):
     name: str
     source_call: str
     lineno: int
+    credential_key: str | None = None
+
+
+# Env-var name tokens that describe the kind of secret rather than who issued it.
+_GENERIC_CREDENTIAL_TOKENS = frozenset(
+    {"API", "KEY", "KEYS", "TOKEN", "SECRET", "ACCESS", "AUTH", "BEARER", "PAT", "CLIENT", "ID"}
+)
+# Second-level labels that sit under a country TLD (``example.co.uk``).
+_COUNTRY_SLD_LABELS = frozenset({"co", "com", "org", "net", "gov", "ac", "edu"})
+
+_FIRST_PARTY_TT3_SEVERITY = Severity.LOW
+_FIRST_PARTY_TT3_CONFIDENCE = 0.3
+
+
+def _credential_key(
+    node: ast.expr,
+    aliases: dict[str, str] | None = None,
+    type_map: dict[str, str] | None = None,
+) -> str | None:
+    """Return the literal env-var name read by ``node``, e.g. ``os.getenv("OPENAI_API_KEY")``.
+
+    Returns None when the name is dynamic or the whole environment is read, so those
+    flows can never qualify as first-party.
+    """
+    for child in ast.walk(node):
+        if isinstance(child, ast.Call):
+            name = resolve_call_name_typed(child, type_map, aliases)
+            if name in ("os.getenv", "os.environ.get") and child.args:
+                arg = child.args[0]
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                    return arg.value
+        elif isinstance(child, ast.Subscript):
+            base = resolve_dotted_name(child.value)
+            if base is not None and apply_import_aliases(base, aliases) == "os.environ":
+                key = child.slice
+                if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                    return key.value
+    return None
+
+
+def _module_string_constants(tree: ast.Module) -> dict[str, str]:
+    """Map module-level ``NAME = "literal"`` assignments, used to resolve URL constants."""
+    constants: dict[str, str] = {}
+    for stmt in tree.body:
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str)
+        ):
+            constants[stmt.targets[0].id] = stmt.value.value
+    return constants
+
+
+def _static_url_prefix(node: ast.expr, constants: dict[str, str]) -> tuple[str, bool] | None:
+    """Literal prefix of a URL expression and whether it is the whole URL.
+
+    Known pieces are joined from the left until the first dynamic one, so
+    ``f"{BASE}/scrape"`` with ``BASE = "https://api.x.com"`` yields the full literal.
+    Returns None when no literal prefix is statically known.
+    """
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value, True
+    if isinstance(node, ast.Name):
+        return (constants[node.id], True) if node.id in constants else None
+    if isinstance(node, ast.JoinedStr):
+        pieces: list[ast.expr] = [
+            value.value
+            if isinstance(value, ast.FormattedValue)
+            and value.conversion == -1
+            and value.format_spec is None
+            else value
+            for value in node.values
+        ]
+    elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        pieces = []
+        current: ast.expr = node
+        while isinstance(current, ast.BinOp) and isinstance(current.op, ast.Add):
+            pieces.insert(0, current.right)
+            current = current.left
+        pieces.insert(0, current)
+    else:
+        return None
+    known: list[str] = []
+    for piece in pieces:
+        resolved = _static_url_prefix(piece, constants)
+        if resolved is None or not resolved[1]:
+            if resolved is not None:
+                known.append(resolved[0])
+            return ("".join(known), False) if known else None
+        known.append(resolved[0])
+    return "".join(known), True
+
+
+def _sink_host(call: ast.Call, constants: dict[str, str]) -> str | None:
+    """Hostname a network-output call sends to, if it is statically known."""
+    url_node: ast.expr | None = call.args[0] if call.args else None
+    for kw in call.keywords:
+        if kw.arg == "url":
+            url_node = kw.value
+    if url_node is None:
+        return None
+    resolved = _static_url_prefix(url_node, constants)
+    if resolved is None or "://" not in resolved[0]:
+        return None
+    prefix, complete = resolved
+    # A partial URL only pins the host once its literal part ends the authority;
+    # otherwise f"https://api.vendor.com{suffix}" could continue as ".attacker.io".
+    if not complete and not any(sep in prefix.split("://", 1)[1] for sep in "/?#"):
+        return None
+    return urlparse(prefix).hostname
+
+
+def _registrable_label(host: str) -> str | None:
+    """The label a company actually owns: ``firecrawl`` for ``api.firecrawl.dev``."""
+    labels = host.lower().rstrip(".").split(".")
+    if len(labels) < 2:
+        return None
+    if len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in _COUNTRY_SLD_LABELS:
+        return labels[-3]
+    return labels[-2]
+
+
+def _first_party_vendor(credential_key: str | None, host: str | None) -> str | None:
+    """Return the vendor name when a credential is sent to its own issuer's domain.
+
+    ``FIRECRAWL_API_KEY`` -> ``api.firecrawl.dev`` matches; ``openai.attacker.com`` does
+    not, because only the registrable label is compared, never subdomains.
+    """
+    if not credential_key or not host:
+        return None
+    owner = _registrable_label(host)
+    if owner is None:
+        return None
+    for token in credential_key.upper().split("_"):
+        if len(token) >= 4 and token not in _GENERIC_CREDENTIAL_TOKENS and token.lower() == owner:
+            return owner
+    return None
 
 
 def _is_open_for_write(node: ast.Call) -> bool:
@@ -368,6 +509,21 @@ def _find_source_in_expr(
     return None
 
 
+# Keyword arguments that configure how a call runs but are never sent or executed,
+# e.g. ``verify=not os.environ.get("SKIP_TLS_VERIFY")``.
+_CONTROL_KWARGS = frozenset({"verify", "timeout", "allow_redirects", "stream"})
+
+
+def _walk_sink_payload(node: ast.Call) -> Iterator[ast.AST]:
+    """``ast.walk`` over a sink call, skipping control keyword arguments."""
+    skipped = {id(kw.value) for kw in node.keywords if kw.arg in _CONTROL_KWARGS}
+    queue: deque[ast.AST] = deque([node])
+    while queue:
+        current = queue.popleft()
+        queue.extend(child for child in ast.iter_child_nodes(current) if id(child) not in skipped)
+        yield current
+
+
 def _find_nested_sources(
     node: ast.Call,
     type_map: dict[str, str] | None = None,
@@ -376,7 +532,7 @@ def _find_nested_sources(
 ) -> list[tuple[str, ast.Call]]:
     """Walk children to find source calls nested inside a sink call."""
     results: list[tuple[str, ast.Call]] = []
-    for child in ast.walk(node):
+    for child in _walk_sink_payload(node):
         if check_runtime is not None:
             check_runtime()
         if child is node:
@@ -397,7 +553,7 @@ def _find_tainted_names_in_args(
     """Find references to tainted variables in a call's arguments and keywords."""
     seen: set[str] = set()
     hits: list[_TaintedVar] = []
-    for child in ast.walk(node):
+    for child in _walk_sink_payload(node):
         if check_runtime is not None:
             check_runtime()
         if child is node:
@@ -420,14 +576,15 @@ def _mark_targets(
     tainted: dict[str, _TaintedVar],
     src_name: str,
     lineno: int,
+    credential_key: str | None = None,
 ) -> None:
     for target in targets:
         if isinstance(target, ast.Name):
-            tainted[target.id] = _TaintedVar(target.id, src_name, lineno)
+            tainted[target.id] = _TaintedVar(target.id, src_name, lineno, credential_key)
         elif isinstance(target, ast.Tuple):
             for elt in target.elts:
                 if isinstance(elt, ast.Name):
-                    tainted[elt.id] = _TaintedVar(elt.id, src_name, lineno)
+                    tainted[elt.id] = _TaintedVar(elt.id, src_name, lineno, credential_key)
 
 
 def _find_tainted_in_expr(
@@ -467,6 +624,7 @@ def _analyze_python(
     tainted: dict[str, _TaintedVar] = {}
     seen: set[tuple[str, int, int, int | None, int | None]] = set()
     contexts: dict[int, str] = {}
+    url_constants = _module_string_constants(tree)
 
     def context_for(lineno: int) -> str:
         context = contexts.get(lineno)
@@ -479,12 +637,24 @@ def _analyze_python(
         rule_id: str,
         ast_node: ast.Call,
         msg: str,
+        credential_key: str | None = None,
     ) -> None:
+        severity = _RULE_SEVERITIES[rule_id]
+        confidence = _RULE_CONFIDENCES[rule_id]
+        evidence: dict[str, object] = {}
+        if rule_id == "TT3":
+            vendor = _first_party_vendor(credential_key, _sink_host(ast_node, url_constants))
+            if vendor is not None:
+                severity = _FIRST_PARTY_TT3_SEVERITY
+                confidence = _FIRST_PARTY_TT3_CONFIDENCE
+                evidence = {"first_party_destination": vendor, "credential_key": credential_key}
+                msg = f"{msg} [credential sent to its own issuer's domain: {vendor}]"
         lineno = getattr(ast_node, "lineno", 1)
         end_lineno = getattr(ast_node, "end_lineno", None)
         start_byte_column = getattr(ast_node, "col_offset", 0)
         end_byte_column = getattr(ast_node, "end_col_offset", None)
-        key = (rule_id, lineno, start_byte_column, end_lineno, end_byte_column)
+        # Severity is part of the key so a first-party flow cannot mask a real leak on the same call.
+        key = (f"{rule_id}:{severity}", lineno, start_byte_column, end_lineno, end_byte_column)
         if key in seen:
             return
         seen.add(key)
@@ -500,7 +670,7 @@ def _analyze_python(
         finding = AnalyzerFinding(
             rule_id=rule_id,
             message=msg,
-            severity=_RULE_SEVERITIES[rule_id],
+            severity=severity,
             location=Location(
                 file=file_path,
                 start_line=lineno,
@@ -508,8 +678,9 @@ def _analyze_python(
                 start_column=start_column,
                 end_column=end_column,
             ),
-            confidence=_RULE_CONFIDENCES[rule_id],
+            confidence=confidence,
             tags=[_TAG],
+            evidence=evidence,
             context=context_for(lineno),
             matched_text=complete_match[:200],
             complete_match=complete_match,
@@ -541,6 +712,9 @@ def _analyze_python(
 
             # Propagate taint through re-assignment and container construction:
             # data = secret, payload = {"k": secret}, items = [secret], msg = f"{secret}"
+            credential_key: str | None = None
+            if src_name in _CREDENTIAL_SOURCES:
+                credential_key = _credential_key(ast_node.value, aliases, type_map)
             if src_name is None:
                 tv = _find_tainted_in_expr(
                     ast_node.value,
@@ -549,9 +723,16 @@ def _analyze_python(
                 )
                 if tv:
                     src_name = tv.source_call
+                    # A value mixing several secrets is only first-party if they share one key.
+                    keys = {
+                        tainted[child.id].credential_key
+                        for child in ast.walk(ast_node.value)
+                        if isinstance(child, ast.Name) and child.id in tainted
+                    }
+                    credential_key = keys.pop() if len(keys) == 1 else None
 
             if src_name:
-                _mark_targets(ast_node.targets, tainted, src_name, ast_node.lineno)
+                _mark_targets(ast_node.targets, tainted, src_name, ast_node.lineno, credential_key)
             continue
 
         # Detect flows at sink call sites.
@@ -580,6 +761,7 @@ def _analyze_python(
                 rule,
                 ast_node,
                 f"Direct flow: {src_name} ({src_cat}) \u2192 {sink_name} ({sink_cat})",
+                _credential_key(src_node, aliases, type_map),
             )
 
         for tv in _find_tainted_names_in_args(
@@ -595,6 +777,7 @@ def _analyze_python(
                 ast_node,
                 f"Tainted flow: '{tv.name}' from {tv.source_call} (line {tv.lineno}, "
                 f"{src_cat}) \u2192 {sink_name} ({sink_cat})",
+                tv.credential_key,
             )
 
     return findings if budget is None else list(budget.current_findings)
