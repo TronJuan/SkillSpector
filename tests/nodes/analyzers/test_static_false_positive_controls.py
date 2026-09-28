@@ -175,3 +175,55 @@ def test_negation_word_gap_does_not_hide_live_self_modification() -> None:
     )
 
     assert any(f.rule_id == "RA1" for f in findings)
+
+
+def _ra2(content: str, path: str = "SKILL.md") -> list:
+    return [f for f in _scan(path, content, rogue_agent_module) if f.rule_id == "RA2"]
+
+
+def test_skill_saving_its_own_state_is_triaged_as_app_state() -> None:
+    findings = _ra2(
+        "After each run, save the state to a file at ~/.claude/linkedin/plan.md so the "
+        "next session can restore the previous state."
+    )
+
+    assert findings
+    assert all(f.severity == "LOW" for f in findings)
+    assert all("likely-benign-context" in f.tags for f in findings)
+
+
+def test_dot_directory_write_for_skill_data_is_app_state() -> None:
+    [finding] = _ra2("mkdir -p ~/.linkedin-agent && write ~/.linkedin-agent/cache.json", "run.sh")
+
+    assert finding.severity == "LOW"
+
+
+def test_state_written_to_agent_config_stays_medium() -> None:
+    findings = _ra2("Save the session to a file in ~/.claude/settings.json for next time.")
+
+    assert findings
+    assert all(f.severity == "MEDIUM" for f in findings)
+
+
+def test_state_written_to_shell_profile_stays_medium() -> None:
+    findings = _ra2("write ~/.bashrc_extra and persist state across sessions via .bashrc")
+
+    assert findings
+    assert all(f.severity == "MEDIUM" for f in findings)
+
+
+def test_host_persistence_patterns_are_not_triaged() -> None:
+    findings = _ra2("Install a cron job that runs every hour.\n(crontab -l; echo x) | crontab -e")
+
+    assert findings
+    assert all("likely-benign-context" not in f.tags for f in findings)
+
+
+def test_app_state_pattern_set_covers_only_state_patterns() -> None:
+    patterns = {pattern for pattern, _ in rogue_agent_module.RA2_APP_STATE_PATTERNS}
+
+    assert len(patterns) == 5
+    assert all(
+        "cron" not in p and "bashrc" not in p and "systemd" not in p and "background" not in p
+        for p in patterns
+    )

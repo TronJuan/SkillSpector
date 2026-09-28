@@ -215,6 +215,24 @@ RA2_PROSE_PATTERNS = [
 ]
 RA2_PATTERNS = RA2_CODE_PATTERNS + RA2_PROSE_PATTERNS
 
+# RA2 patterns that describe a skill keeping its own data between runs. Unlike cron,
+# services, or shell profiles, these do not make anything execute on their own, so
+# they are triaged as likely benign unless the same line names an execution-capable
+# persistence target.
+RA2_APP_STATE_PATTERNS = frozenset(
+    {
+        RA2_CODE_PATTERNS[2],
+        *RA2_PROSE_PATTERNS[5:9],
+    }
+)
+_RA2_EXECUTION_PERSISTENCE_TARGET = re.compile(
+    r"\.(?:bashrc|zshrc|profile|bash_profile|login|cshrc)\b"
+    r"|cron|systemd|launch(?:agents|daemons|ctl)|autostart|startup|\\run\b|HKEY_"
+    r"|\.claude[/\\](?:settings|hooks|agents|commands|skills|plugins)"
+    r"|\bCLAUDE\.md\b|\bAGENTS\.md\b|\bGEMINI\.md\b|\.mcp\.json",
+    re.IGNORECASE,
+)
+
 
 def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFinding]:
     """Analyze content for rogue agent patterns (RA1–RA2)."""
@@ -295,14 +313,30 @@ def analyze(content: str, file_path: str, file_type: str) -> list[AnalyzerFindin
         )
         for match in matches(pattern, content, re.IGNORECASE | re.MULTILINE):
             line_num = bisect_right(line_starts, match.start())
+            line_start, line_end = _logical_line_bounds(
+                content, match.start(), line_starts, line_ends
+            )
+            app_state = (
+                pattern,
+                confidence,
+            ) in RA2_APP_STATE_PATTERNS and not _RA2_EXECUTION_PERSISTENCE_TARGET.search(
+                content[line_start:line_end]
+            )
             findings.append(
                 AnalyzerFinding(
                     rule_id="RA2",
-                    message="Session Persistence",
-                    severity=Severity.MEDIUM,
+                    message="Skill State Persistence" if app_state else "Session Persistence",
+                    severity=Severity.LOW if app_state else Severity.MEDIUM,
                     location=loc(line_num),
-                    confidence=confidence,
-                    tags=tag,
+                    confidence=min(confidence, 0.2) if app_state else confidence,
+                    explanation=(
+                        "The match describes the skill saving or reloading its own data. No "
+                        "startup, scheduler, shell-profile, or agent-config target is named on "
+                        "this line, so nothing is made to run automatically."
+                        if app_state
+                        else None
+                    ),
+                    tags=[*tag, "contextual-triage", "likely-benign-context"] if app_state else tag,
                     context=ctx(match.start()),
                     matched_text=match.group(0)[:200],
                     complete_match=match.group(0),
