@@ -33,7 +33,8 @@ def _scan(target: str) -> dict[str, object]:
                 "output_format": "json",
                 "use_llm": False,
                 "llm_requested": False,
-                "source_local_only": True,
+                # Matches `skillspector scan`; True treats every executable as concealed (SC9).
+                "source_local_only": False,
             }
         )
     except Exception as exc:  # a failed scan is a result, not a crash of the benchmark
