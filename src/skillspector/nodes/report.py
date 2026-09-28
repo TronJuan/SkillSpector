@@ -22,6 +22,7 @@ based on state["output_format"]. Single place for formatting (CLI and REST API r
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
@@ -37,6 +38,7 @@ from rich.table import Table
 
 from skillspector import __version__ as skillspector_version
 from skillspector.dependency_sources import redact_text
+from skillspector.file_roles import ROLE_WEIGHTS, classify_file_role
 from skillspector.inference_usage import sanitize_inference_usage
 from skillspector.inspection_ledger import (
     MAX_FINDING_OUTPUT_RECORDS,
@@ -485,7 +487,110 @@ def _risk_score_floor(finding: Finding) -> int:
     return 0
 
 
+SCORING_MODE_ENV = "SKILLSPECTOR_SCORING"
+_SCORING_MODES = ("legacy", "contextual")
+
+# Code-hygiene findings: real maintenance issues, but not evidence that the skill
+# means harm. Contextual scoring reports them without letting them drive the verdict.
+HYGIENE_RULE_IDS = frozenset({"SC1", "SC4", "SC5", "LP3", "LP4"})
+
+# Each additional rule, ranked by contribution, counts for 70% of the one before it.
+# Adding more files can therefore never lower the score (padding does not dilute a
+# payload), while many weak signals converge instead of summing past 100.
+_CONTEXTUAL_DECAY = 0.7
+
+
+def scoring_mode() -> str:
+    """Return the active scoring mode; unset or unknown values keep ``legacy``."""
+    mode = os.environ.get(SCORING_MODE_ENV, "").strip().lower()
+    return mode if mode in _SCORING_MODES else "legacy"
+
+
+def _band_and_recommendation(score: int) -> tuple[str, str]:
+    severity_band = "LOW"
+    for threshold, band in _RISK_SEVERITY_BANDS:
+        if score >= threshold:
+            severity_band = band
+            break
+    return severity_band, _RISK_RECOMMENDATION.get(severity_band, "CAUTION")
+
+
+def _compute_contextual_risk_score(
+    findings: list[Finding],
+    has_executable_scripts: bool,
+    component_metadata: list[dict[str, object]] | None = None,
+) -> tuple[int, str, str]:
+    """Risk score that weighs where a finding is and keeps large repos from saturating.
+
+    Differences from the legacy score:
+
+    * each finding is scaled by the role of its file (see ``file_roles.ROLE_WEIGHTS``),
+    * only the strongest finding per rule counts,
+    * rules are combined with geometric decay instead of a plain sum, and
+    * hygiene rules (``HYGIENE_RULE_IDS``) are excluded from the threat score.
+
+    Blocking floors for unanalyzable executable content apply unchanged.
+    """
+    executable_paths = {
+        str(component.get("path", ""))
+        for component in component_metadata or []
+        if component.get("executable")
+    }
+    strongest: dict[str, float] = {}
+    for finding in findings:
+        confidence = max(0.0, min(1.0, finding.confidence))
+        rule_id = finding.rule_id or "UNKNOWN"
+        if confidence <= 0.0 or rule_id in HYGIENE_RULE_IDS:
+            continue
+        contribution = _SEVERITY_POINTS.get((finding.severity or "LOW").upper(), 5) * confidence
+        contribution *= ROLE_WEIGHTS[classify_file_role(finding.file)]
+        if has_executable_scripts and finding.file in executable_paths:
+            contribution *= 1.3
+        strongest[rule_id] = max(strongest.get(rule_id, 0.0), contribution)
+
+    ranked = sorted(strongest.values(), reverse=True)
+    score = sum(value * _CONTEXTUAL_DECAY**index for index, value in enumerate(ranked))
+
+    score_floor = max(
+        (_risk_score_floor(f) for f in findings if max(0.0, min(1.0, f.confidence)) > 0.0),
+        default=0,
+    )
+    if component_metadata and any(
+        component.get("excluded_from_analysis") is True
+        and component.get("allowed_exclusion") is not True
+        and (
+            component.get("executable") is True
+            or component.get("excluded_inspection_incomplete") is True
+        )
+        for component in component_metadata
+    ):
+        score_floor = max(score_floor, 51)
+    final_score = min(100, max(score_floor, int(score)))
+    return (final_score, *_band_and_recommendation(final_score))
+
+
+def _contextual_scoring_summary(findings: Sequence[Finding]) -> dict[str, object]:
+    """Extra risk_assessment fields; empty in legacy mode so its output is unchanged."""
+    if scoring_mode() != "contextual":
+        return {}
+    return {
+        "scoring_mode": "contextual",
+        "hygiene_findings": sum(1 for f in findings if f.rule_id in HYGIENE_RULE_IDS),
+    }
+
+
 def _compute_risk_score(
+    findings: list[Finding],
+    has_executable_scripts: bool,
+    component_metadata: list[dict[str, object]] | None = None,
+) -> tuple[int, str, str]:
+    """Dispatch to the scoring mode selected by ``SKILLSPECTOR_SCORING``."""
+    if scoring_mode() == "contextual":
+        return _compute_contextual_risk_score(findings, has_executable_scripts, component_metadata)
+    return _compute_legacy_risk_score(findings, has_executable_scripts, component_metadata)
+
+
+def _compute_legacy_risk_score(
     findings: list[Finding],
     has_executable_scripts: bool,
     component_metadata: list[dict[str, object]] | None = None,
@@ -1016,6 +1121,12 @@ def _format_terminal(
     risk_table.add_row(
         "Recommendation", f"[{color}]{risk_recommendation.replace('_', ' ')}[/{color}]"
     )
+    contextual = _contextual_scoring_summary(findings)
+    if contextual:
+        risk_table.add_row(
+            "Scoring",
+            f"contextual ({contextual['hygiene_findings']} hygiene findings reported, not scored)",
+        )
     console.print(risk_table)
 
     console.print("\n")
@@ -1316,6 +1427,7 @@ def _format_json(
             "severity": risk_severity,
             "recommendation": risk_recommendation,
             "max_issue_severity": _max_issue_severity(findings),
+            **_contextual_scoring_summary(findings),
         },
         "components": [
             {

@@ -560,6 +560,25 @@ All detected patterns are listed in the tables above.
 | 51-80 | HIGH | DO NOT INSTALL |
 | 81-100 | CRITICAL | DO NOT INSTALL |
 
+### Contextual scoring
+
+The default formula adds up to 1.75× each rule's points for every distinct rule that
+fires, so large repositories reach 100 from many weak, unrelated matches. Set
+`SKILLSPECTOR_SCORING=contextual` to opt into a formula that:
+
+- **Weights findings by file role.** `SKILL.md`, agent instructions, `references/`
+  and scripts count fully. Tests and examples count half, and READMEs and `docs/`
+  count about a third. `conftest.py`, `setup.py` and `__init__.py` always count
+  fully because tools run them implicitly.
+- **Counts each rule once and combines rules with decay.** Rules are ranked by
+  their strongest finding and each later rule is discounted. Adding files can never
+  lower the score, so padding a repository does not hide a payload.
+- **Separates hygiene from threat.** Unpinned, vulnerable or abandoned dependencies
+  and permission-declaration gaps (SC1, SC4, SC5, LP3, LP4) are still reported, but
+  they don't move the verdict. JSON output adds `scoring_mode` and `hygiene_findings`.
+
+Blocking floors, such as shipped bytecode or unanalyzable executables, apply in both modes.
+
 ## Example Output
 
 ### Terminal Output
@@ -630,6 +649,7 @@ Issues (2)
 | `SKILLSPECTOR_COMPAT_BASE_URL` | Base URL for a generic OpenAI-compatible provider. | Required when `SKILLSPECTOR_PROVIDER=openai_compatible` |
 | `SKILLSPECTOR_MODEL` | Override the active provider model. For hosted providers, this replaces the bundled default from the LLM Analysis table. For CLI providers, this is forwarded as `--model` instead of using the local runtime fallback. | Optional |
 | `SKILLSPECTOR_MODEL_REGISTRY` | Override the bundled per-provider YAML registry (`src/skillspector/providers/<provider>/model_registry.yaml`) with a custom path. | Optional |
+| `SKILLSPECTOR_SCORING` | Risk-score formula: `legacy` (default) or `contextual`. See [Contextual scoring](#contextual-scoring). Unset or unknown values keep `legacy`. | Optional |
 | `SKILLSPECTOR_LOG_LEVEL` | Log level: `DEBUG`, `INFO`, `WARNING`, `ERROR` (default: `WARNING`). | Optional |
 
 > **CLI providers** (`claude_cli`, `codex_cli`, `gemini_cli`, `opencode_cli`): No API key is needed. Authentication is managed entirely by the agent CLI's own login session. SkillSpector never reads or forwards API keys when these providers are active. The subprocess is run with capabilities restricted, and untrusted skill content is delivered only via stdin.
